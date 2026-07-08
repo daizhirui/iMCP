@@ -110,39 +110,47 @@ actor StdioProxy {
             }
         }
 
-        // Create a structured concurrency task group for handling I/O
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            // Add task for handling stdin to network
-            group.addTask { [stdinBufferSize] in
-                do {
-                    try await self.handleStdinToNetwork(bufferSize: stdinBufferSize)
-                } catch {
-                    await log.error("Stdin handler failed: \(error)")
-                    throw error
+        // Create a structured concurrency task group for handling I/O.
+        // Wrapped in do/catch so the connection is always torn down via
+        // stop(), whether the group finishes normally or a task throws —
+        // when a task throws, control leaves the closure at `group.next()`
+        // immediately, so the cancelAll()/stop() calls below it never run.
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                // Add task for handling stdin to network
+                group.addTask { [stdinBufferSize] in
+                    do {
+                        try await self.handleStdinToNetwork(bufferSize: stdinBufferSize)
+                    } catch {
+                        await log.error("Stdin handler failed: \(error)")
+                        throw error
+                    }
                 }
-            }
 
-            // Add task for handling network to stdout
-            group.addTask { [networkBufferSize] in
-                do {
-                    try await self.handleNetworkToStdout(bufferSize: networkBufferSize)
-                } catch {
-                    await log.error("Network handler failed: \(error)")
-                    throw error
+                // Add task for handling network to stdout
+                group.addTask { [networkBufferSize] in
+                    do {
+                        try await self.handleNetworkToStdout(bufferSize: networkBufferSize)
+                    } catch {
+                        await log.error("Network handler failed: \(error)")
+                        throw error
+                    }
                 }
+
+                // Wait for any task to complete (or fail)
+                try await group.next()
+                await log.debug("A task completed, cancelling remaining tasks")
+
+                // If we get here, one of the tasks completed or failed
+                // Cancel all remaining tasks
+                group.cancelAll()
             }
-
-            // Wait for any task to complete (or fail)
-            try await group.next()
-            await log.debug("A task completed, cancelling remaining tasks")
-
-            // If we get here, one of the tasks completed or failed
-            // Cancel all remaining tasks
-            group.cancelAll()
-
-            // Stop the proxy
+        } catch {
             await self.stop()
+            throw error
         }
+
+        await self.stop()
     }
 
     /// Stops the proxy and cleans up resources
@@ -475,7 +483,12 @@ actor MCPService: Service {
     private var currentProxy: StdioProxy?
 
     func run() async throws {
+        let clock = ContinuousClock()
+
         while !Task.isShuttingDownGracefully {
+            let attemptStart = clock.now
+            var retryDelay: Duration = .seconds(5)
+
             do {
                 await log.info("Starting Bonjour service discovery...")
 
@@ -586,25 +599,25 @@ actor MCPService: Service {
 
                 do {
                     try await proxy.start()
+                    // Both I/O tasks ended without throwing (e.g. stdin EOF).
+                    // Fall through to reconnect using the default retry delay.
                 } catch let error as StdioProxyError {
                     switch error {
-                    // Removed stdinTimeout case as it's no longer thrown
-                    // case .stdinTimeout:
-                    //     await log.info("Stdin timed out, will reconnect...")
-                    //     try await Task.sleep(for: .seconds(1))
-                    //     continue
                     case .networkTimeout:
                         await log.info("Network timed out, will reconnect...")
-                        try await Task.sleep(for: .seconds(1))
-                        continue
+                        retryDelay = .seconds(1)
                     case .connectionClosed:
-                        await log.critical("Connection closed, terminating...")
-                        return
+                        await log.info("Connection to iMCP closed, will reconnect...")
+                        retryDelay = .seconds(1)
                     }
                 } catch let error as NWError where error.errorCode == 54 || error.errorCode == 57 {
-                    // Handle connection reset by peer (54) or socket not connected (57)
-                    await log.critical("Network connection terminated: \(error), shutting down...")
-                    return
+                    // Connection reset by peer (54) or socket not connected (57) —
+                    // typically the iMCP app restarting or a brief network blip.
+                    // Reconnect instead of exiting: MCP clients treat this process
+                    // exiting as "disconnected" and can take much longer to notice
+                    // and respawn it than we'd take to just reconnect ourselves.
+                    await log.info("Network connection terminated: \(error), will reconnect...")
+                    retryDelay = .seconds(1)
                 } catch {
                     // Rethrow other errors to be handled by the outer catch block
                     throw error
@@ -612,8 +625,15 @@ actor MCPService: Service {
             } catch {
                 // Handle all other errors with retry
                 await log.error("Connection error: \(error)")
-                await log.info("Will retry connection in 5 seconds...")
-                try await Task.sleep(for: .seconds(5))
+            }
+
+            // Enforce a floor on retry spacing so a persistently failing
+            // connection can never spin in a tight loop, regardless of which
+            // path above was taken.
+            let elapsed = clock.now - attemptStart
+            let remaining = retryDelay - elapsed
+            if remaining > .zero {
+                try await Task.sleep(for: remaining)
             }
         }
     }

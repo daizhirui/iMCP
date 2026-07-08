@@ -693,7 +693,7 @@ actor ServerNetworkManager {
 
                     if listenerState != .ready {
                         log.warning(
-                            "Listener not in ready state, current state: \\(listenerState)"
+                            "Listener not in ready state, current state: \(String(describing: listenerState))"
                         )
 
                         let shouldAttemptRestart: Bool
@@ -706,7 +706,7 @@ actor ServerNetworkManager {
 
                         if shouldAttemptRestart {
                             log.info(
-                                "Attempting to restart listener (state: \\(listenerState)) because it was failed or cancelled."
+                                "Attempting to restart listener (state: \(String(describing: listenerState))) because it was failed or cancelled."
                             )
                             try? await currentDM.restartWithRandomPort()
                         }
