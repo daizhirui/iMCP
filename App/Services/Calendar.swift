@@ -36,7 +36,7 @@ final class CalendarService: Service {
                 openWorldHint: false
             )
         ) { arguments in
-            guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
+            guard try await self.eventStore.requestFullAccessToEvents() else {
                 log.error("Calendar access not authorized")
                 throw NSError(
                     domain: "CalendarError",
@@ -70,7 +70,7 @@ final class CalendarService: Service {
                     ),
                     "end": .string(
                         description:
-                            "End date/time (defaults to one week from start; one day if start is date-only). If timezone is omitted, local time is assumed.",
+                            "End date/time (defaults to one week from start; one day if start is date-only). If timezone is omitted, local time is assumed. A date-only value includes that whole day.",
                         format: .dateTime
                     ),
                     "calendars": .array(
@@ -103,7 +103,7 @@ final class CalendarService: Service {
                 openWorldHint: false
             )
         ) { arguments in
-            guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
+            guard try await self.eventStore.requestFullAccessToEvents() else {
                 log.error("Calendar access not authorized")
                 throw NSError(
                     domain: "CalendarError",
@@ -131,11 +131,21 @@ final class CalendarService: Service {
             var startIsDateOnly = false
             var endIsDateOnly = false
 
-            if case .string(let start) = arguments["start"],
-                let parsedStart = ISO8601DateFormatter.parsedLenientISO8601Date(
-                    fromISO8601String: start
-                )
-            {
+            if case .string(let start) = arguments["start"] {
+                guard
+                    let parsedStart = ISO8601DateFormatter.parsedLenientISO8601Date(
+                        fromISO8601String: start
+                    )
+                else {
+                    throw NSError(
+                        domain: "CalendarError",
+                        code: 2,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "Invalid start date format. Expected ISO 8601 format."
+                        ]
+                    )
+                }
                 hasStart = true
                 startDate = parsedStart.date
                 startIsDateOnly = parsedStart.isDateOnly
@@ -345,9 +355,7 @@ final class CalendarService: Service {
                 openWorldHint: false
             )
         ) { arguments in
-            try await self.activate()
-
-            guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
+            guard try await self.eventStore.requestFullAccessToEvents() else {
                 log.error("Calendar access not authorized")
                 throw NSError(
                     domain: "CalendarError",
@@ -545,13 +553,20 @@ final class CalendarService: Service {
         Tool(
             name: "events_delete",
             description:
-                "Delete one or more calendar events by their identifiers. For recurring events, 'span' controls whether to remove just this occurrence or all future occurrences. Removals are batched and committed atomically.",
+                "Delete one or more calendar events. Pass 'ids' to delete several events at once, or 'identifier' (optionally with 'start') to delete a single event. For a recurring event, pass 'identifier' plus the 'start' date of the occurrence to delete; 'span' controls whether to remove just that occurrence or it and all future occurrences. All events are validated before any is removed, and removals are committed atomically.",
             inputSchema: .object(
                 properties: [
                     "ids": .array(
                         description:
-                            "Identifiers of events to delete (the '@id' values returned by events_fetch or events_create).",
+                            "Identifiers of events to delete (the '@id' values returned by events_fetch or events_create). Recurring events cannot be deleted this way; use 'identifier' with 'start'.",
                         items: .string()
+                    ),
+                    "identifier": .string(
+                        description: "Identifier of a single event to delete"
+                    ),
+                    "start": .string(
+                        description:
+                            "Start date of the occurrence to delete (ISO 8601). Only valid with 'identifier'. Required for recurring events, since every occurrence shares the same identifier."
                     ),
                     "span": .string(
                         description:
@@ -560,18 +575,17 @@ final class CalendarService: Service {
                         enum: EKSpan.allCases.map { .string($0.stringValue) }
                     ),
                 ],
-                required: ["ids"],
                 additionalProperties: false
             ),
             annotations: .init(
                 title: "Delete Events",
+                readOnlyHint: false,
                 destructiveHint: true,
+                idempotentHint: true,
                 openWorldHint: false
             )
         ) { arguments in
-            try await self.activate()
-
-            guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
+            guard try await self.eventStore.requestFullAccessToEvents() else {
                 log.error("Calendar access not authorized")
                 throw NSError(
                     domain: "CalendarError",
@@ -580,38 +594,129 @@ final class CalendarService: Service {
                 )
             }
 
-            guard case .array(let idValues) = arguments["ids"], !idValues.isEmpty else {
+            let span: EKSpan
+            switch arguments["span"]?.stringValue {
+            case nil, "thisEvent":
+                span = .thisEvent
+            case "futureEvents":
+                span = .futureEvents
+            case let other?:
                 throw NSError(
                     domain: "CalendarError",
                     code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: "At least one event id is required"]
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "Invalid span \"\(other)\". Expected \"thisEvent\" or \"futureEvents\"."
+                    ]
                 )
             }
 
-            let span: EKSpan
-            if case .string(let spanStr) = arguments["span"] {
-                span = EKSpan(spanStr)
-            } else {
-                span = .thisEvent
+            var ids: [String] = []
+            if case .array(let idValues) = arguments["ids"] {
+                for case .string(let id) in idValues { ids.append(id) }
+            }
+            if case .string(let identifier) = arguments["identifier"] {
+                ids.append(identifier)
+            }
+            guard !ids.isEmpty else {
+                throw NSError(
+                    domain: "CalendarError",
+                    code: 2,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Pass 'ids' or 'identifier' to choose events to delete"
+                    ]
+                )
             }
 
-            var removed: [Event] = []
-            for case .string(let id) in idValues {
-                guard let event = self.eventStore.event(withIdentifier: id) else {
+            let startString = arguments["start"]?.stringValue
+            if startString != nil && ids.count != 1 {
+                throw NSError(
+                    domain: "CalendarError",
+                    code: 2,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "'start' can only be used when deleting a single event"
+                    ]
+                )
+            }
+
+            // Resolve every event before removing any, so one bad id
+            // leaves the calendar untouched.
+            var events: [EKEvent] = []
+            for id in ids {
+                guard let anyOccurrence = self.eventStore.event(withIdentifier: id) else {
                     throw NSError(
                         domain: "CalendarError",
                         code: 3,
-                        userInfo: [
-                            NSLocalizedDescriptionKey: "No event found with id '\(id)'"
-                        ]
+                        userInfo: [NSLocalizedDescriptionKey: "No event found with id '\(id)'"]
                     )
                 }
+
+                // Every occurrence of a recurring event shares one identifier,
+                // and `event(withIdentifier:)` always resolves it to the first occurrence.
+                // When a start date is given,
+                // refetch that exact occurrence so `thisEvent` removes the right one
+                // and `futureEvents` starts from it rather than from the whole series.
+                if let startString {
+                    guard
+                        let parsedStart = ISO8601DateFormatter.parsedLenientISO8601Date(
+                            fromISO8601String: startString
+                        )
+                    else {
+                        throw NSError(
+                            domain: "CalendarError",
+                            code: 2,
+                            userInfo: [
+                                NSLocalizedDescriptionKey:
+                                    "Invalid start date format. Expected ISO 8601 format."
+                            ]
+                        )
+                    }
+                    let startDate = Calendar.current.normalizedStartDate(
+                        from: parsedStart.date,
+                        isDateOnly: parsedStart.isDateOnly
+                    )
+                    let predicate = self.eventStore.predicateForEvents(
+                        withStart: startDate,
+                        end: startDate.addingTimeInterval(1),
+                        calendars: nil
+                    )
+                    guard
+                        let occurrence = self.eventStore.events(matching: predicate).first(where: {
+                            $0.eventIdentifier == id
+                                && abs($0.startDate.timeIntervalSince(startDate)) < 1
+                        })
+                    else {
+                        throw NSError(
+                            domain: "CalendarError",
+                            code: 3,
+                            userInfo: [
+                                NSLocalizedDescriptionKey:
+                                    "No occurrence of event \(id) starts at \(startString)"
+                            ]
+                        )
+                    }
+                    events.append(occurrence)
+                } else if anyOccurrence.hasRecurrenceRules {
+                    throw NSError(
+                        domain: "CalendarError",
+                        code: 2,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "Event \(id) is recurring. Pass 'identifier' with the 'start' date of the occurrence to delete."
+                        ]
+                    )
+                } else {
+                    events.append(anyOccurrence)
+                }
+            }
+
+            var removed: [Event] = []
+            for event in events {
                 var snapshot = Event(event)
                 snapshot.identifier = event.eventIdentifier
                 try self.eventStore.remove(event, span: span, commit: false)
                 removed.append(snapshot)
             }
-
             try self.eventStore.commit()
 
             return removed
